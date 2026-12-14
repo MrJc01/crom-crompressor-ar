@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"fyne.io/systray"
+	"github.com/hanwen/go-fuse/v2/fuse"
 
 	"github.com/MrJc01/crom-crompressor-ar/internal/fusefs"
 	"github.com/MrJc01/crom-crompressor-ar/internal/server"
@@ -41,9 +42,10 @@ type App struct {
 	st  *vault.Store
 	opt Options
 
-	mu      sync.Mutex
-	webOn   bool
-	webSrv  *server.Server
+	mu       sync.Mutex
+	webOn    bool
+	webSrv   *server.Server
+	fuseSrv  *fuse.Server
 	quitting bool
 
 	mStatus *systray.MenuItem
@@ -52,18 +54,15 @@ type App struct {
 }
 
 // Run executa o app de bandeija (bloqueia até Sair).
-// SIGTERM (systemd stop) desmonta com elegância antes de encerrar.
+// SIGTERM/SIGINT/SIGHUP desmontam com elegância antes de encerrar.
 func Run(st *vault.Store, opt Options) error {
 	opt = normalizeOptions(opt)
 	app := &App{st: st, opt: opt}
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGTERM)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	go func() {
 		<-sigCh
-		fusefs.RecoverStaleMount(opt.Mountpoint)
-		if fusefs.IsMounted(opt.Mountpoint) {
-			_ = exec.Command("fusermount3", "-u", opt.Mountpoint).Run()
-		}
+		app.unmountClean()
 		systray.Quit()
 	}()
 	systray.Run(app.onReady, app.onExit)
@@ -104,7 +103,7 @@ func (a *App) onReady() {
 	onClick(a.mWebTgl, a.toggleWeb)
 	onClick(systray.AddMenuItem("Treinar codebook", "Retreina o codebook com os dados do cofre"), a.trainBrain)
 	systray.AddSeparator()
-	onClick(systray.AddMenuItem("Sair", "Encerra o crom-ar residente (mantém montagem)"), systray.Quit)
+	onClick(systray.AddMenuItem("Sair", "Desmonta o cofre com segurança e encerra o crom-ar"), systray.Quit)
 
 	if !a.opt.NoAutoMount && !fusefs.IsMountedHealthy(a.opt.Mountpoint) {
 		a.mount()
@@ -120,6 +119,20 @@ func (a *App) onReady() {
 
 func (a *App) onExit() {
 	a.stopWeb()
+	a.unmountClean()
+}
+
+func (a *App) unmountClean() {
+	a.mu.Lock()
+	srv := a.fuseSrv
+	a.fuseSrv = nil
+	a.mu.Unlock()
+	if srv != nil {
+		_ = srv.Unmount()
+	}
+	if fusefs.IsMounted(a.opt.Mountpoint) {
+		_ = fusefs.UnmountClean(a.opt.Mountpoint)
+	}
 }
 
 func (a *App) refreshMenu() {
@@ -150,8 +163,11 @@ func (a *App) toggleMount() {
 		return
 	}
 	if fusefs.IsMounted(a.opt.Mountpoint) {
-		if err := execFusermount(a.opt.Mountpoint); err != nil {
-			fmt.Fprintf(os.Stderr, "! desmontagem falhou: %v\n", err)
+		a.unmountClean()
+		if fusefs.IsMounted(a.opt.Mountpoint) {
+			if err := execFusermount(a.opt.Mountpoint); err != nil {
+				fmt.Fprintf(os.Stderr, "! desmontagem falhou: %v\n", err)
+			}
 		}
 	} else {
 		a.mount()
@@ -169,6 +185,9 @@ func (a *App) mount() {
 		fmt.Fprintf(os.Stderr, "! montagem falhou: %v\n", err)
 		return
 	}
+	a.mu.Lock()
+	a.fuseSrv = srv
+	a.mu.Unlock()
 	go srv.Serve()
 }
 
@@ -261,10 +280,7 @@ func (a *App) trainBrain() {
 }
 
 func execFusermount(mountpoint string) error {
-	if err := exec.Command("fusermount3", "-u", mountpoint).Run(); err != nil {
-		return exec.Command("fusermount", "-u", mountpoint).Run()
-	}
-	return nil
+	return fusefs.UnmountClean(mountpoint)
 }
 
 func openGUI(target string) {

@@ -623,8 +623,8 @@ func cmdFuse(args []string) error {
 	mountpoint = vault.ExpandHome(mountpoint)
 
 	if *unmount {
-		if exec.Command("fusermount3", "-u", mountpoint).Run() != nil {
-			return exec.Command("fusermount", "-u", mountpoint).Run()
+		if err := fusefs.UnmountClean(mountpoint); err != nil {
+			return err
 		}
 		fmt.Println("✔ desmontado:", mountpoint)
 		return nil
@@ -990,6 +990,7 @@ After=graphical-session.target
 
 [Service]
 ExecStart=%s tray
+ExecStopPost=-/bin/sh -c 'fusermount3 -uz "$HOME/CromAr" 2>/dev/null || fusermount -uz "$HOME/CromAr" 2>/dev/null || true'
 Restart=on-failure
 
 [Install]

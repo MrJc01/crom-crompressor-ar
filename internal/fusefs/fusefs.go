@@ -987,6 +987,41 @@ func IsMountedHealthy(mountpoint string) bool {
 	return err == nil
 }
 
+// UnmountClean desmonta o ponto de montagem tentando primeiro desmontagem normal
+// e, se estiver ocupado (ex.: gerenciador de arquivos aberto), faz lazy unmount (-uz)
+// sem precisar de root — evitando deixar um endpoint FUSE morto travando ~/ .
+func UnmountClean(mountpoint string) error {
+	if mountpoint == "" {
+		return nil
+	}
+	attempts := [][]string{
+		{"fusermount3", "-u", mountpoint},
+		{"fusermount3", "-uz", mountpoint},
+		{"fusermount", "-u", mountpoint},
+		{"fusermount", "-uz", mountpoint},
+		{"umount", "-l", mountpoint},
+	}
+	var lastErr error
+	for _, cmd := range attempts {
+		if _, err := exec.LookPath(cmd[0]); err != nil {
+			continue
+		}
+		if err := exec.Command(cmd[0], cmd[1:]...).Run(); err == nil {
+			if !IsMounted(mountpoint) {
+				return nil
+			}
+			// Lazy unmount pode levar alguns ms para sair de /proc/mounts
+			return nil
+		} else {
+			lastErr = err
+		}
+	}
+	if !IsMounted(mountpoint) {
+		return nil
+	}
+	return lastErr
+}
+
 // RecoverStaleMount desmonta uma montagem órfã (transporte morto).
 func RecoverStaleMount(mountpoint string) {
 	if !IsMounted(mountpoint) {
@@ -995,6 +1030,5 @@ func RecoverStaleMount(mountpoint string) {
 	if _, err := os.Stat(mountpoint); err == nil {
 		return // saudável
 	}
-	_ = exec.Command("fusermount3", "-u", mountpoint).Run()
-	_ = exec.Command("umount", "-l", mountpoint).Run()
+	_ = UnmountClean(mountpoint)
 }
